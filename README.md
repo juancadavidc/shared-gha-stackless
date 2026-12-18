@@ -190,6 +190,9 @@ jobs:
 | `test-command` | — | Comando con el stack arriba; vacío = ninguno |
 | `ref` | evento | Commit a verificar |
 
+**`images-plan.yml`** — (interno de `staging`/`release`) normaliza `images` en una matriz y valida
+las claves. Outputs: `images`, `smoke-images`, `has-smoke`, `names`.
+
 **`docker-publish.yml`** — build + push a `ghcr.io/<owner>/<repo>/<service>` (en minúsculas) con
 cada tag de `tags`. Usa el `GITHUB_TOKEN`: el job que llama necesita `packages: write`. Inputs:
 `context`, `dockerfile`, `service` (`web`), `tags` (requerido), `build-args`, `ref`.
@@ -209,8 +212,56 @@ corre con `wait` y una URL.
 imagen (`context`, `dockerfile`, `service`, `build-args`) y del deploy (`staging-url`;
 `production-url`, `health-path`, `health-expect`). `release.yml` además requiere `tag`.
 
-Para un monorepo con varias imágenes, llama `docker-publish` y `coolify-deploy` una vez por
-servicio en vez de usar los flujos.
+`release.yml` además acepta `deploy` (`true`): con `false` publica las imágenes y crea el release
+pero no redespliega producción (útil mientras no existe la app de producción).
+
+#### Monorepos: varias imágenes con `images`
+
+Con el input `images` (arreglo JSON), `staging.yml` y `release.yml` hacen CI, smoke y publicación
+**por imagen** y un solo redeploy al final. Sin `images` hay una única imagen armada con los inputs
+sueltos (`service`, `context`, …), así que los consumidores de una imagen no cambian nada.
+
+Cada elemento acepta estas claves; las que falten salen del input suelto del mismo nombre:
+
+| Clave | Equivale a |
+|-------|-----------|
+| `service` | `service` (obligatoria y única: nombre de la imagen, `ghcr.io/<owner>/<repo>/<service>`) |
+| `context`, `dockerfile`, `build-args` | igual que el input suelto |
+| `working-directory`, `node-version-file`, `node-version`, `postgres`, `skip-scripts` | `node-ci` de esa imagen |
+| `ci-env` | `ci-env` (env de `node-ci`) |
+| `smoke` | `false` omite el smoke de esa imagen (workers/consumers sin HTTP) |
+| `smoke-env`, `smoke-health-paths`, `smoke-port` | igual que el input suelto |
+
+```yaml
+    with:
+      node-version: "24"            # por omisión de todas las imágenes
+      images: |
+        [
+          { "service": "web", "context": "./web", "working-directory": "web",
+            "build-args": "NEXT_PUBLIC_X=${{ vars.NEXT_PUBLIC_X }}",
+            "smoke-env": "SECRET=fake\nOTRA=fake" },
+          { "service": "worker", "context": "./worker", "working-directory": "worker",
+            "postgres": false, "smoke": false }
+        ]
+```
+
+- Los valores multilínea (`env`, `build-args`) llevan `\n` dentro del JSON.
+- Claves desconocidas, `service` repetido o inválido, o tipos incorrectos fallan en el job
+  `plan` con un mensaje claro (typos no pasan en silencio).
+- Todas las imágenes comparten tags: `:staging` + `:<sha>` en staging, `:vX.Y.Z` + `:latest` en
+  release. Si una sola falla en CI, smoke o publicación, no se despliega.
+- Cada entrada corre su propio `node-ci`: dos imágenes con el mismo `working-directory` corren
+  su CI dos veces.
+- Los valores de `images` viajan como output de un job y GitHub **descarta** (con un warning
+  `Skip output ... may contain secret`) los outputs que contengan algo que parezca secreto, como la
+  contraseña de una URL con credenciales (`postgres://user:pass@host`). Si falta la matriz, revisa
+  eso; las env de mentira de `images` no deben llevar URLs con credenciales.
+- Los `${{ vars.X }}` dentro del JSON se interpolan antes de parsearlo: un valor con comillas o
+  saltos de línea rompería el JSON (úsalos solo con valores simples).
+- Los nombres de los jobs cambian a `CI <service>`, `Smoke <service>` y `Publicar <service>`.
+
+Para casos que esto no cubre, sigue siendo posible llamar `docker-publish` y `coolify-deploy`
+directamente desde el caller.
 
 ## Desarrollo de este repo
 
