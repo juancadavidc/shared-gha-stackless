@@ -82,9 +82,9 @@ jobs:
           {
             "service": "API",
             "context": "tests/fixtures/smoke-app",
-            "working-directory": "tests/fixtures/npm-subdir",
+            "working-directory": "tests/fixtures/npm-api",
             "skip-scripts": "build",
-            "ci-env": "FIXTURE_FLAG=hola\nDATABASE_URL=postgres://ci:ci@localhost:5432/ci?fixture=1",
+            "ci-env": "FIXTURE_FLAG=hola\nOTRA_FLAG=tambien",
             "smoke-env": "FIXTURE_FLAG=hola",
             "smoke-health-paths": "/health /health/db"
           },

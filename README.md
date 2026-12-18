@@ -252,6 +252,10 @@ Cada elemento acepta estas claves; las que falten salen del input suelto del mis
   release. Si una sola falla en CI, smoke o publicación, no se despliega.
 - Cada entrada corre su propio `node-ci`: dos imágenes con el mismo `working-directory` corren
   su CI dos veces.
+- Los valores de `images` viajan como output de un job y GitHub **descarta** (con un warning
+  `Skip output ... may contain secret`) los outputs que contengan algo que parezca secreto, como la
+  contraseña de una URL con credenciales (`postgres://user:pass@host`). Si falta la matriz, revisa
+  eso; las env de mentira de `images` no deben llevar URLs con credenciales.
 - Los `${{ vars.X }}` dentro del JSON se interpolan antes de parsearlo: un valor con comillas o
   saltos de línea rompería el JSON (úsalos solo con valores simples).
 - Los nombres de los jobs cambian a `CI <service>`, `Smoke <service>` y `Publicar <service>`.
