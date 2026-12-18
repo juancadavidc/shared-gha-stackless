@@ -4,6 +4,9 @@ name: release
 #   validar el tag → CI y smoke sobre ese commit → imagen :vX.Y.Z + :latest → tag y release
 #   final vX.Y.Z → redeploy de la app de producción en Coolify → esperar → health check.
 #
+# Una o varias imágenes (input `images`), todas con la misma versión vX.Y.Z. Con `deploy: false`
+# no hay redeploy de producción (útil mientras no exista la app).
+#
 # `latest` = último release verificado; es lo que corre producción.
 #
 # El job que llama necesita `permissions: { contents: write, packages: write }` y
@@ -55,7 +58,7 @@ on:
       smoke-port:
         type: string
         default: "3000"
-      # --- imagen ---
+      # --- imagen (con `images`, estos son los valores por omisión de cada imagen) ---
       context:
         type: string
         default: .
@@ -68,7 +71,22 @@ on:
       build-args:
         type: string
         default: ""
+      images:
+        description: >-
+          Arreglo JSON de imágenes para un monorepo (ver images-plan.yml). Cada elemento acepta
+          service, context, dockerfile, build-args, working-directory, node-version-file,
+          node-version, postgres, ci-env, skip-scripts, smoke, smoke-env, smoke-health-paths y
+          smoke-port; lo que falte sale del input suelto del mismo nombre. Vacío = una sola
+          imagen con los inputs sueltos. Las claves con valores multilínea van con \n.
+        type: string
+        default: ""
       # --- deploy ---
+      deploy:
+        description: >-
+          Redeploy de producción en Coolify. Con false se publica la imagen y se crea el release,
+          pero no se despliega (aún no hay app de producción)
+        type: boolean
+        default: true
       production-url:
         description: URL pública de producción (por defecto, vars.PRODUCTION_URL); sin ella no hay health check
         type: string
@@ -119,37 +137,74 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Promoviendo $RC_TAG ($sha) → $version" >> "$GITHUB_STEP_SUMMARY"
 
-  ci:
-    needs: prepare
-    uses: ./.github/workflows/node-ci.yml
+  plan:
+    name: Plan de imágenes
+    uses: ./.github/workflows/images-plan.yml
     with:
       runs-on: ${{ inputs.runs-on }}
-      ref: ${{ needs.prepare.outputs.sha }}
+      images: ${{ inputs.images }}
       working-directory: ${{ inputs.working-directory }}
       node-version-file: ${{ inputs.node-version-file }}
       node-version: ${{ inputs.node-version }}
       postgres: ${{ inputs.postgres }}
-      env: ${{ inputs.ci-env }}
+      ci-env: ${{ inputs.ci-env }}
       skip-scripts: ${{ inputs.skip-scripts }}
+      smoke: ${{ inputs.smoke }}
+      smoke-env: ${{ inputs.smoke-env }}
+      smoke-health-paths: ${{ inputs.smoke-health-paths }}
+      smoke-port: ${{ inputs.smoke-port }}
+      context: ${{ inputs.context }}
+      dockerfile: ${{ inputs.dockerfile }}
+      service: ${{ inputs.service }}
+      build-args: ${{ inputs.build-args }}
+
+  ci:
+    name: CI ${{ matrix.image.service }}
+    needs: [prepare, plan]
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.images) }}
+    uses: ./.github/workflows/node-ci.yml
+    with:
+      runs-on: ${{ inputs.runs-on }}
+      ref: ${{ needs.prepare.outputs.sha }}
+      working-directory: ${{ matrix.image.working-directory }}
+      node-version-file: ${{ matrix.image.node-version-file }}
+      node-version: ${{ matrix.image.node-version }}
+      postgres: ${{ matrix.image.postgres }}
+      env: ${{ matrix.image.ci-env }}
+      skip-scripts: ${{ matrix.image.skip-scripts }}
 
   smoke:
-    needs: prepare
-    if: inputs.smoke
+    name: Smoke ${{ matrix.image.service }}
+    needs: [prepare, plan]
+    if: needs.plan.outputs.has-smoke == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.smoke-images) }}
     uses: ./.github/workflows/image-smoke.yml
     with:
       runs-on: ${{ inputs.runs-on }}
       ref: ${{ needs.prepare.outputs.sha }}
-      context: ${{ inputs.context }}
-      dockerfile: ${{ inputs.dockerfile }}
-      build-args: ${{ inputs.build-args }}
-      env: ${{ inputs.smoke-env }}
-      health-paths: ${{ inputs.smoke-health-paths }}
-      port: ${{ inputs.smoke-port }}
-      postgres: ${{ inputs.postgres }}
+      context: ${{ matrix.image.context }}
+      dockerfile: ${{ matrix.image.dockerfile }}
+      build-args: ${{ matrix.image.build-args }}
+      env: ${{ matrix.image.smoke-env }}
+      health-paths: ${{ matrix.image.smoke-health-paths }}
+      port: ${{ matrix.image.smoke-port }}
+      postgres: ${{ matrix.image.postgres }}
 
   publish:
-    needs: [prepare, ci, smoke]
+    name: Publicar ${{ matrix.image.service }}
+    needs: [prepare, plan, ci, smoke]
+    # smoke puede venir "skipped" (sin imágenes con smoke); cualquier otro resultado bloquea.
     if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.ci.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.smoke.result) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.images) }}
     permissions:
       contents: read
       packages: write
@@ -157,16 +212,16 @@ jobs:
     with:
       runs-on: ${{ inputs.runs-on }}
       ref: ${{ needs.prepare.outputs.sha }}
-      context: ${{ inputs.context }}
-      dockerfile: ${{ inputs.dockerfile }}
-      service: ${{ inputs.service }}
-      build-args: ${{ inputs.build-args }}
+      context: ${{ matrix.image.context }}
+      dockerfile: ${{ matrix.image.dockerfile }}
+      service: ${{ matrix.image.service }}
+      build-args: ${{ matrix.image.build-args }}
       # La versión queda fija para rollback; `latest` es lo que despliega producción.
       tags: ${{ needs.prepare.outputs.version }} latest
 
   release:
     name: Crear tag y release final
-    needs: [prepare, publish]
+    needs: [prepare, plan, publish]
     runs-on: ${{ inputs.runs-on || vars.CI_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: write
@@ -176,9 +231,11 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           RC_TAG: ${{ needs.prepare.outputs.rc_tag }}
           SHA: ${{ needs.prepare.outputs.sha }}
-          IMAGE: ${{ needs.publish.outputs.image }}
+          IMAGES: ${{ needs.plan.outputs.names }}
         run: |
           # Notas desde el último release final (si existe), no desde el primer commit.
+          tagged=""
+          for image in $IMAGES; do tagged+="${tagged:+, }\`${image}:${VERSION}\`"; done
           prev="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')"
           gh release create "$VERSION" \
             --repo "$GITHUB_REPOSITORY" \
@@ -187,10 +244,11 @@ jobs:
             --latest \
             --generate-notes \
             ${prev:+--notes-start-tag "$prev"} \
-            --notes "Promovido desde el pre-release $RC_TAG. Imagen: \`${IMAGE}:${VERSION}\`."
+            --notes "Promovido desde el pre-release $RC_TAG. Imágenes: ${tagged}."
 
   deploy:
     needs: release
+    if: inputs.deploy
     uses: ./.github/workflows/coolify-deploy.yml
     with:
       runs-on: ${{ inputs.runs-on }}

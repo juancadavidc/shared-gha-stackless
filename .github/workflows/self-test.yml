@@ -1,7 +1,9 @@
 name: self-test
 
 # CI del propio repo: lint de los workflows y los bloques corriendo contra las fixtures de
-# tests/fixtures. docker-publish y coolify-deploy se prueban en los repos consumidores.
+# tests/fixtures. docker-publish y coolify-deploy se prueban en los repos consumidores. El modo
+# multi-imagen de staging/release se prueba aquí hasta donde se puede sin publicar: images-plan
+# (una y varias imágenes) y las mismas matrices de CI y smoke que usan los flujos.
 
 on:
   pull_request:
@@ -59,3 +61,106 @@ jobs:
       env-file: tests/fixtures/compose-app/.env.example
       timeout-seconds: "120"
       test-command: curl -fsS http://localhost:18080/
+
+  # --- images-plan y matrices de los flujos staging/release ---
+  plan-single:
+    uses: ./.github/workflows/images-plan.yml
+    with:
+      working-directory: tests/fixtures/npm-subdir
+      service: api
+      smoke-health-paths: /health
+
+  plan-multi:
+    uses: ./.github/workflows/images-plan.yml
+    with:
+      # Por omisión de todas las imágenes: Node 24 y smoke sobre /health.
+      node-version: "24"
+      smoke-health-paths: /health
+      build-args: FIXTURE_BUILD_ARG=horneado
+      images: |
+        [
+          {
+            "service": "API",
+            "context": "tests/fixtures/smoke-app",
+            "working-directory": "tests/fixtures/npm-subdir",
+            "skip-scripts": "build",
+            "ci-env": "FIXTURE_FLAG=hola\nDATABASE_URL=postgres://ci:ci@localhost:5432/ci?fixture=1",
+            "smoke-env": "FIXTURE_FLAG=hola",
+            "smoke-health-paths": "/health /health/db"
+          },
+          {
+            "service": "worker",
+            "context": "tests/fixtures/pnpm-app",
+            "working-directory": "tests/fixtures/pnpm-app",
+            "postgres": false,
+            "smoke": false
+          }
+        ]
+
+  plan-assert:
+    needs: [plan-single, plan-multi]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Plan de una sola imagen (compatibilidad con consumidores existentes)
+        env:
+          IMAGES: ${{ needs.plan-single.outputs.images }}
+          SMOKE: ${{ needs.plan-single.outputs.smoke-images }}
+          HAS_SMOKE: ${{ needs.plan-single.outputs.has-smoke }}
+          NAMES: ${{ needs.plan-single.outputs.names }}
+        run: |
+          jq -e 'length == 1 and .[0].service == "api" and .[0]["working-directory"] == "tests/fixtures/npm-subdir"
+            and .[0].postgres == true and .[0].smoke == true and .[0].context == "."
+            and .[0]["node-version-file"] == ".nvmrc" and .[0]["smoke-health-paths"] == "/health"' <<<"$IMAGES"
+          [ "$(jq length <<<"$SMOKE")" = 1 ]
+          [ "$HAS_SMOKE" = true ]
+          [ "$NAMES" = "ghcr.io/${GITHUB_REPOSITORY,,}/api" ]
+      - name: Plan de varias imágenes
+        env:
+          IMAGES: ${{ needs.plan-multi.outputs.images }}
+          SMOKE: ${{ needs.plan-multi.outputs.smoke-images }}
+          HAS_SMOKE: ${{ needs.plan-multi.outputs.has-smoke }}
+          NAMES: ${{ needs.plan-multi.outputs.names }}
+        run: |
+          jq -e 'length == 2
+            and .[0].postgres == true and .[0]["node-version"] == "24"
+            and .[0]["build-args"] == "FIXTURE_BUILD_ARG=horneado"
+            and (.[0]["ci-env"] | split("\n") | length) == 2
+            and .[0]["smoke-health-paths"] == "/health /health/db"
+            and .[1].postgres == false and .[1].smoke == false
+            and .[1]["smoke-health-paths"] == "/health"' <<<"$IMAGES"
+          jq -e 'length == 1 and .[0].service == "API"' <<<"$SMOKE"
+          [ "$HAS_SMOKE" = true ]
+          # los nombres de imagen salen en minúsculas
+          [ "$NAMES" = "ghcr.io/${GITHUB_REPOSITORY,,}/api ghcr.io/${GITHUB_REPOSITORY,,}/worker" ]
+
+  multi-ci:
+    needs: plan-multi
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan-multi.outputs.images) }}
+    uses: ./.github/workflows/node-ci.yml
+    with:
+      working-directory: ${{ matrix.image.working-directory }}
+      node-version-file: ${{ matrix.image.node-version-file }}
+      node-version: ${{ matrix.image.node-version }}
+      postgres: ${{ matrix.image.postgres }}
+      env: ${{ matrix.image.ci-env }}
+      skip-scripts: ${{ matrix.image.skip-scripts }}
+
+  multi-smoke:
+    needs: plan-multi
+    if: needs.plan-multi.outputs.has-smoke == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan-multi.outputs.smoke-images) }}
+    uses: ./.github/workflows/image-smoke.yml
+    with:
+      context: ${{ matrix.image.context }}
+      dockerfile: ${{ matrix.image.dockerfile }}
+      build-args: ${{ matrix.image.build-args }}
+      env: ${{ matrix.image.smoke-env }}
+      health-paths: ${{ matrix.image.smoke-health-paths }}
+      port: ${{ matrix.image.smoke-port }}
+      postgres: ${{ matrix.image.postgres }}

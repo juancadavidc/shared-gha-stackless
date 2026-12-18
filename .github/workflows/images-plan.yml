@@ -1,0 +1,179 @@
+name: images-plan
+
+# Normaliza la lista de imágenes de un repo (una sola o varias) para que staging.yml y release.yml
+# las recorran con una matriz. Sin `images` hay una única imagen armada con los inputs sueltos,
+# así que los consumidores de una imagen no cambian nada.
+#
+# `images` es un arreglo JSON; cada elemento acepta estas claves (todas opcionales; lo que falte
+# se toma del input suelto del mismo nombre):
+#   service, context, dockerfile, build-args,
+#   working-directory, node-version-file, node-version, postgres, ci-env, skip-scripts,
+#   smoke, smoke-env, smoke-health-paths, smoke-port
+# `smoke: false` es para imágenes sin servidor HTTP (workers, consumers).
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: Etiqueta del runner (p. ej. home-pc). Vacío = vars.CI_RUNNER del repo que llama, y si no hay, ubuntu-latest
+        type: string
+        default: ""
+      images:
+        description: Arreglo JSON de imágenes (ver arriba). Vacío = una sola imagen con los inputs sueltos
+        type: string
+        default: ""
+      working-directory:
+        type: string
+        default: .
+      node-version-file:
+        type: string
+        default: .nvmrc
+      node-version:
+        type: string
+        default: ""
+      postgres:
+        type: boolean
+        default: true
+      ci-env:
+        type: string
+        default: ""
+      skip-scripts:
+        type: string
+        default: ""
+      smoke:
+        type: boolean
+        default: true
+      smoke-env:
+        type: string
+        default: ""
+      smoke-health-paths:
+        type: string
+        default: /api/health
+      smoke-port:
+        type: string
+        default: "3000"
+      context:
+        type: string
+        default: .
+      dockerfile:
+        type: string
+        default: ""
+      service:
+        type: string
+        default: web
+      build-args:
+        type: string
+        default: ""
+    outputs:
+      images:
+        description: Matriz JSON con todas las claves ya resueltas, una entrada por imagen
+        value: ${{ jobs.plan.outputs.images }}
+      smoke-images:
+        description: Subconjunto de images con smoke activo
+        value: ${{ jobs.plan.outputs.smoke-images }}
+      has-smoke:
+        description: "'true' si alguna imagen tiene smoke"
+        value: ${{ jobs.plan.outputs.has-smoke }}
+      names:
+        description: Nombres completos de las imágenes (sin tag), separados por espacio
+        value: ${{ jobs.plan.outputs.names }}
+
+permissions: {}
+
+jobs:
+  plan:
+    name: Plan de imágenes
+    runs-on: ${{ inputs.runs-on || vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    outputs:
+      images: ${{ steps.plan.outputs.images }}
+      smoke-images: ${{ steps.plan.outputs.smoke-images }}
+      has-smoke: ${{ steps.plan.outputs.has-smoke }}
+      names: ${{ steps.plan.outputs.names }}
+    steps:
+      - id: plan
+        env:
+          IMAGES: ${{ inputs.images }}
+          REPOSITORY: ${{ github.repository }}
+          D_WORKDIR: ${{ inputs.working-directory }}
+          D_NODE_VERSION_FILE: ${{ inputs.node-version-file }}
+          D_NODE_VERSION: ${{ inputs.node-version }}
+          D_POSTGRES: ${{ inputs.postgres }}
+          D_CI_ENV: ${{ inputs.ci-env }}
+          D_SKIP_SCRIPTS: ${{ inputs.skip-scripts }}
+          D_SMOKE: ${{ inputs.smoke }}
+          D_SMOKE_ENV: ${{ inputs.smoke-env }}
+          D_SMOKE_PATHS: ${{ inputs.smoke-health-paths }}
+          D_SMOKE_PORT: ${{ inputs.smoke-port }}
+          D_CONTEXT: ${{ inputs.context }}
+          D_DOCKERFILE: ${{ inputs.dockerfile }}
+          D_SERVICE: ${{ inputs.service }}
+          D_BUILD_ARGS: ${{ inputs.build-args }}
+        run: |
+          cat > "$RUNNER_TEMP/plan.jq" <<'JQ'
+          def pick($k; $d): if has($k) and .[$k] != null then .[$k] else $d end;
+          def need($k; $t): if (.[$k] | type) != $t then error("images[\(.service)].\($k) debe ser \($t)") else . end;
+          ["service","context","dockerfile","build-args","working-directory","node-version-file",
+           "node-version","postgres","ci-env","skip-scripts","smoke","smoke-env",
+           "smoke-health-paths","smoke-port"] as $allowed
+          | (if $images == "" then [{}] else ($images | fromjson) end) as $list
+          | if ($list | type) != "array" or ($list | length) == 0
+            then error("images debe ser un arreglo JSON no vacío") else . end
+          | $list
+          | map(
+              if type != "object" then error("cada elemento de images debe ser un objeto") else . end
+              | (keys - $allowed) as $unknown
+              | if ($unknown | length) > 0
+                then error("claves desconocidas en images: \($unknown | join(", "))") else . end
+              | {
+                  "service": pick("service"; $d.service),
+                  "context": pick("context"; $d.context),
+                  "dockerfile": pick("dockerfile"; $d.dockerfile),
+                  "build-args": pick("build-args"; $d["build-args"]),
+                  "working-directory": pick("working-directory"; $d["working-directory"]),
+                  "node-version-file": pick("node-version-file"; $d["node-version-file"]),
+                  "node-version": pick("node-version"; $d["node-version"]),
+                  "postgres": pick("postgres"; $d.postgres),
+                  "ci-env": pick("ci-env"; $d["ci-env"]),
+                  "skip-scripts": pick("skip-scripts"; $d["skip-scripts"]),
+                  "smoke": pick("smoke"; $d.smoke),
+                  "smoke-env": pick("smoke-env"; $d["smoke-env"]),
+                  "smoke-health-paths": pick("smoke-health-paths"; $d["smoke-health-paths"]),
+                  "smoke-port": pick("smoke-port"; $d["smoke-port"])
+                }
+              | need("postgres"; "boolean") | need("smoke"; "boolean")
+              | if (.service | test("^[A-Za-z0-9][A-Za-z0-9._-]*$") | not)
+                then error("service inválido: '\(.service)'") else . end
+            )
+          | if (map(.service | ascii_downcase) | unique | length) != length
+            then error("hay servicios repetidos en images") else . end
+          JQ
+
+          if ! plan="$(jq -n -c -f "$RUNNER_TEMP/plan.jq" \
+            --arg images "$IMAGES" \
+            --argjson d "$(jq -n -c \
+              --arg service "$D_SERVICE" --arg context "$D_CONTEXT" --arg dockerfile "$D_DOCKERFILE" \
+              --arg buildargs "$D_BUILD_ARGS" --arg workdir "$D_WORKDIR" \
+              --arg nvf "$D_NODE_VERSION_FILE" --arg nv "$D_NODE_VERSION" \
+              --argjson postgres "$D_POSTGRES" --arg cienv "$D_CI_ENV" --arg skip "$D_SKIP_SCRIPTS" \
+              --argjson smoke "$D_SMOKE" --arg smokeenv "$D_SMOKE_ENV" \
+              --arg paths "$D_SMOKE_PATHS" --arg port "$D_SMOKE_PORT" \
+              '{service:$service, context:$context, dockerfile:$dockerfile, "build-args":$buildargs,
+                "working-directory":$workdir, "node-version-file":$nvf, "node-version":$nv,
+                postgres:$postgres, "ci-env":$cienv, "skip-scripts":$skip, smoke:$smoke,
+                "smoke-env":$smokeenv, "smoke-health-paths":$paths, "smoke-port":$port}')" \
+            2>"$RUNNER_TEMP/plan.err")"; then
+            echo "::error::$(cat "$RUNNER_TEMP/plan.err")"
+            exit 1
+          fi
+
+          smoke_images="$(jq -c 'map(select(.smoke))' <<<"$plan")"
+          names="$(jq -r --arg repo "${REPOSITORY,,}" \
+            'map("ghcr.io/\($repo)/\(.service | ascii_downcase)") | join(" ")' <<<"$plan")"
+          {
+            echo "images=$plan"
+            echo "smoke-images=$smoke_images"
+            echo "has-smoke=$(jq 'length > 0' <<<"$smoke_images")"
+            echo "names=$names"
+          } >> "$GITHUB_OUTPUT"
+          echo "Imágenes: $names" >> "$GITHUB_STEP_SUMMARY"

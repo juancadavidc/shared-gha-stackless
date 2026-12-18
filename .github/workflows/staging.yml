@@ -4,6 +4,9 @@ name: staging
 # redeploy de la app de staging en Coolify. `latest` nunca sale de aquí: es de producción y
 # solo lo mueve release.yml.
 #
+# Una o varias imágenes (input `images`): CI, smoke y publicación corren por imagen; el redeploy es
+# uno solo, cuando todas quedaron publicadas.
+#
 # El job que llama necesita `permissions: { contents: read, packages: write }` y
 # `secrets: inherit`.
 
@@ -49,7 +52,7 @@ on:
       smoke-port:
         type: string
         default: "3000"
-      # --- imagen ---
+      # --- imagen (con `images`, estos son los valores por omisión de cada imagen) ---
       context:
         type: string
         default: .
@@ -62,6 +65,15 @@ on:
       build-args:
         type: string
         default: ""
+      images:
+        description: >-
+          Arreglo JSON de imágenes para un monorepo (ver images-plan.yml). Cada elemento acepta
+          service, context, dockerfile, build-args, working-directory, node-version-file,
+          node-version, postgres, ci-env, skip-scripts, smoke, smoke-env, smoke-health-paths y
+          smoke-port; lo que falte sale del input suelto del mismo nombre. Vacío = una sola
+          imagen con los inputs sueltos. Las claves con valores multilínea van con \n.
+        type: string
+        default: ""
       # --- deploy ---
       staging-url:
         description: URL pública de staging (por defecto, vars.STAGING_URL)
@@ -69,44 +81,82 @@ on:
         default: ""
 
 jobs:
-  ci:
-    uses: ./.github/workflows/node-ci.yml
+  plan:
+    name: Plan de imágenes
+    uses: ./.github/workflows/images-plan.yml
     with:
       runs-on: ${{ inputs.runs-on }}
+      images: ${{ inputs.images }}
       working-directory: ${{ inputs.working-directory }}
       node-version-file: ${{ inputs.node-version-file }}
       node-version: ${{ inputs.node-version }}
       postgres: ${{ inputs.postgres }}
-      env: ${{ inputs.ci-env }}
+      ci-env: ${{ inputs.ci-env }}
       skip-scripts: ${{ inputs.skip-scripts }}
+      smoke: ${{ inputs.smoke }}
+      smoke-env: ${{ inputs.smoke-env }}
+      smoke-health-paths: ${{ inputs.smoke-health-paths }}
+      smoke-port: ${{ inputs.smoke-port }}
+      context: ${{ inputs.context }}
+      dockerfile: ${{ inputs.dockerfile }}
+      service: ${{ inputs.service }}
+      build-args: ${{ inputs.build-args }}
+
+  ci:
+    name: CI ${{ matrix.image.service }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.images) }}
+    uses: ./.github/workflows/node-ci.yml
+    with:
+      runs-on: ${{ inputs.runs-on }}
+      working-directory: ${{ matrix.image.working-directory }}
+      node-version-file: ${{ matrix.image.node-version-file }}
+      node-version: ${{ matrix.image.node-version }}
+      postgres: ${{ matrix.image.postgres }}
+      env: ${{ matrix.image.ci-env }}
+      skip-scripts: ${{ matrix.image.skip-scripts }}
 
   smoke:
-    if: inputs.smoke
+    name: Smoke ${{ matrix.image.service }}
+    needs: plan
+    if: needs.plan.outputs.has-smoke == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.smoke-images) }}
     uses: ./.github/workflows/image-smoke.yml
     with:
       runs-on: ${{ inputs.runs-on }}
-      context: ${{ inputs.context }}
-      dockerfile: ${{ inputs.dockerfile }}
-      build-args: ${{ inputs.build-args }}
-      env: ${{ inputs.smoke-env }}
-      health-paths: ${{ inputs.smoke-health-paths }}
-      port: ${{ inputs.smoke-port }}
-      postgres: ${{ inputs.postgres }}
+      context: ${{ matrix.image.context }}
+      dockerfile: ${{ matrix.image.dockerfile }}
+      build-args: ${{ matrix.image.build-args }}
+      env: ${{ matrix.image.smoke-env }}
+      health-paths: ${{ matrix.image.smoke-health-paths }}
+      port: ${{ matrix.image.smoke-port }}
+      postgres: ${{ matrix.image.postgres }}
 
   publish:
-    needs: [ci, smoke]
-    # smoke puede venir "skipped" (smoke: false); cualquier otro resultado bloquea.
+    name: Publicar ${{ matrix.image.service }}
+    needs: [plan, ci, smoke]
+    # smoke puede venir "skipped" (sin imágenes con smoke); cualquier otro resultado bloquea.
     if: ${{ !cancelled() && needs.ci.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.smoke.result) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.images) }}
     permissions:
       contents: read
       packages: write
     uses: ./.github/workflows/docker-publish.yml
     with:
       runs-on: ${{ inputs.runs-on }}
-      context: ${{ inputs.context }}
-      dockerfile: ${{ inputs.dockerfile }}
-      service: ${{ inputs.service }}
-      build-args: ${{ inputs.build-args }}
+      context: ${{ matrix.image.context }}
+      dockerfile: ${{ matrix.image.dockerfile }}
+      service: ${{ matrix.image.service }}
+      build-args: ${{ matrix.image.build-args }}
       tags: staging ${{ github.sha }}
 
   deploy:
